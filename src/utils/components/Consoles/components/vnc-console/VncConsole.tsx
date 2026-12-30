@@ -16,6 +16,7 @@ import {
 import { type ConsoleComponentState } from '../utils/types';
 import { bindRfbActions } from './bindActions';
 import { ALL_SESSIONS, AUTO_CONNECT, USER_CONNECT, WARN } from './utils/constants';
+import { notifyParentAboutDisconnect } from './utils/notifyAboutDisconnect';
 import * as utils from './utils/util';
 import { type RFB, type RfbSession, type VncConsoleProps } from './utils/VncConsoleTypes';
 import vncLogger from './VncLogger';
@@ -44,10 +45,10 @@ export const VncConsole: FC<VncConsoleProps> = ({
   // eslint-disable-next-line react-hooks/refs -- component renders once by design
   log(`[VncConsole] render. Active session ${sessionRef.current}.`);
 
-  const disconnect = ({ sessionID = sessionRef.current, sourceLabel = 'action' } = {}): void =>
+  const disconnect = (sessionID: number, sourceLabel: string): void =>
     utils.disconnect({ log, rfbRefs: rfbRef, sessionID, sessionRef, setVncState, sourceLabel });
 
-  const connect = (sourceLabel: string, preserveSession: boolean = true): void => {
+  const connect = async (sourceLabel: string, preserveSession = true): Promise<void> => {
     setVncState(() => ({ state: ConsoleState.Connecting }));
     const sessionID = ++sessionRef.current;
     // prevent disconnect for old session to interact with current connection attempt
@@ -56,10 +57,31 @@ export const VncConsole: FC<VncConsoleProps> = ({
     const isEncrypted = isConnectionEncrypted();
     const path = `${basePath}/vnc`;
     const port = window.location.port || (isEncrypted ? SECURE : INSECURE);
+    const endpoint = { hostname: window.location.hostname, path, port };
+    const testUrl = utils.buildUrl({
+      ...endpoint,
+      preserveSession: true,
+      protocol: isEncrypted ? HTTPS : HTTP,
+    });
+    // Avoid rejected WebSocket upgrades, which can trigger Firefox's connection backoff.
+    if (preserveSession) {
+      const result = await utils.checkVncSession(testUrl);
+      if (!isMySession()) return;
+      if (result !== 'unknown') {
+        notifyParentAboutDisconnect({
+          forbidden: result === 'forbidden',
+          log,
+          sessionAlreadyInUse: sourceLabel === USER_CONNECT && result === 'inUse',
+          sessionRef,
+          setVncState,
+          sourceLabel,
+          targetSession: sessionID,
+        });
+        return;
+      }
+    }
     const connectUrl = utils.buildUrl({
-      hostname: window.location.hostname,
-      path,
-      port,
+      ...endpoint,
       preserveSession,
       protocol: isEncrypted ? WSS : WS_PROTOCOL,
     });
@@ -68,9 +90,7 @@ export const VncConsole: FC<VncConsoleProps> = ({
       log(`[VncConsole][${sourceLabel}] connect id=${sessionID} currentId=${sessionRef.current}`);
       isMySession() && setVncState(() => ({ state: ConsoleState.Connected }));
     });
-    rfbInst.addEventListener('disconnect', () =>
-      disconnect({ sessionID, sourceLabel: 'disconnectEvent' }),
-    );
+    rfbInst.addEventListener('disconnect', () => disconnect(sessionID, 'disconnectEvent'));
 
     // noVNC's public API (disconnect event) does not expose error codes.
     // To detect specific WebSocket close codes we need to add our own callback.
@@ -86,17 +106,6 @@ export const VncConsole: FC<VncConsoleProps> = ({
       const isConnecting = rfbInst?._rfbConnectionState === 'connecting';
       const isUserConnect = sourceLabel === USER_CONNECT;
 
-      const testUrl = utils.buildUrl({
-        hostname: window.location.hostname,
-        path,
-        port,
-        // always test with preserveSession turned on
-        // otherwise the test will steal the connection
-        preserveSession: true,
-        // we need to test with http protocol due to bug:
-        // https://github.com/kubevirt/kubevirt/issues/16273
-        protocol: isEncrypted ? HTTPS : HTTP,
-      });
       if (abnormalDisconnect && isConnecting && isUserConnect) {
         log(
           `[VncConsole] abnormal disconnect id=${sessionID} currentId=${sessionRef.current}`,
@@ -142,22 +151,27 @@ export const VncConsole: FC<VncConsoleProps> = ({
       initLogging(vncLogLevel || WARN);
     }
     log(`[VncConsole] auto-connect. Active session ${sessionRef.current}.`);
-    connect(AUTO_CONNECT);
-    const userConnect = (preserveSession?: boolean): void => connect(USER_CONNECT, preserveSession);
+    // Invalidate pending checks even when no RFB instance exists yet.
+    const stop = (unmount = false): void => {
+      const sessionID = ++sessionRef.current;
+      disconnect(unmount ? ALL_SESSIONS : sessionID, unmount ? 'useEffect' : 'action');
+    };
+    const userConnect = (preserveSession?: boolean): void => {
+      void connect(USER_CONNECT, preserveSession);
+    };
     setVncState((prev) => ({
       actions: {
-        // keep the methods bound during connect()
         ...prev.actions,
-        // add stable methods (semi-constant)
         connect: userConnect,
-        disconnect,
+        disconnect: (): void => stop(),
       },
     }));
+    void connect(AUTO_CONNECT);
     // assumption: the parent keeps the object tree stable
     // and prevents re-creating this component (the render is called once)
     // Thanks to that the the cleanup is launched only when the parent is unmounted
     // At this point we don't notify the parent and can just close all sessions
-    return (): void => disconnect({ sessionID: ALL_SESSIONS, sourceLabel: 'useEffect' });
+    return (): void => stop(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional mount-only effect
   }, []);
 

@@ -16,8 +16,17 @@ export function isVncLogLevel(value: unknown): value is VncLogLevel {
   return value === false || (VNC_LOG_LEVELS as unknown as unknown[]).includes(value);
 }
 
-const isSessionAlreadyInUse = (error: Error): boolean => {
-  return error?.message?.includes?.(VNC_IN_USE_ERROR_TEXT) ?? false;
+// The VNC endpoint expects a WebSocket upgrade. Only known errors are conclusive.
+export const checkVncSession = async (
+  testUrl: string,
+): Promise<'forbidden' | 'inUse' | 'unknown'> => {
+  try {
+    await consoleFetchText(testUrl, { cache: 'no-store' });
+  } catch (error) {
+    if (isForbiddenError(error)) return 'forbidden';
+    if (error?.message?.includes?.(VNC_IN_USE_ERROR_TEXT)) return 'inUse';
+  }
+  return 'unknown';
 };
 
 export const isConnectableState = (state: ConsoleState): boolean =>
@@ -111,31 +120,16 @@ export const disconnect = ({
     return;
   }
 
-  // try HTTP request to the same url as websockets
-  // the goal is to trigger an error and parse the message
-  // if it fails with specific error message then VNC is in use
-  // note that the test call is expected to fail
-  // however under some conditions it may connect successfully
-  // in both cases we need asynchronous cleanup
-  consoleFetchText(testUrl)
-    .then(() =>
-      notifyParentAboutDisconnect({
-        log,
-        sessionRef,
-        setVncState,
-        sourceLabel: `${sourceLabel}-unexpected-success`,
-        targetSession: sessionID,
-      }),
-    )
-    .catch((error) =>
-      notifyParentAboutDisconnect({
-        forbidden: isForbiddenError(error),
-        log,
-        sessionAlreadyInUse: isSessionAlreadyInUse(error),
-        sessionRef,
-        setVncState,
-        sourceLabel: `${sourceLabel}-error-triggered`,
-        targetSession: sessionID,
-      }),
-    );
+  // Another session may have started between the preflight and the WebSocket upgrade.
+  void checkVncSession(testUrl).then((result) =>
+    notifyParentAboutDisconnect({
+      forbidden: result === 'forbidden',
+      log,
+      sessionAlreadyInUse: result === 'inUse',
+      sessionRef,
+      setVncState,
+      sourceLabel,
+      targetSession: sessionID,
+    }),
+  );
 };
